@@ -97,6 +97,11 @@ class StepperMotor:
         if self._pins_initialized:
             return
 
+        print(f"GPIO base: {self.gpio_base}")
+        print(f"Pins: STEP={self.step_pin} ({self.gpio_base + self.step_pin}), "
+              f"DIR={self.dir_pin} ({self.gpio_base + self.dir_pin}), "
+              f"ENABLE={self.enable_pin} ({self.gpio_base + self.enable_pin})")
+
         self._step_gpio = GPIOPin(self.step_pin, "out", self.gpio_base)
         self._dir_gpio = GPIOPin(self.dir_pin, "out", self.gpio_base)
         self._enable_gpio = GPIOPin(self.enable_pin, "out", self.gpio_base)

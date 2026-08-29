@@ -5,6 +5,7 @@ Provides low-level GPIO access for Raspberry Pi without external dependencies.
 """
 
 import os
+import time
 from pathlib import Path
 
 GPIO_SYSFS_PATH = Path("/sys/class/gpio")
@@ -12,32 +13,59 @@ GPIO_SYSFS_PATH = Path("/sys/class/gpio")
 
 def find_gpio_base() -> int:
     """
-    Find the GPIO base number for the BCM2711 controller (Raspberry Pi 4).
+    Find the GPIO base number for the BCM GPIO controller.
 
     Returns:
-        The GPIO base number (typically 512 on Pi 4, 0 on older Pis).
+        The GPIO base number (typically 512 on Pi 4/5, 0 on older Pis).
 
     Raises:
         RuntimeError: If no GPIO controller is found.
     """
-    gpio_path = Path("/sys/bus/gpio/devices")
+    # Method 1: Check /sys/class/gpio for gpiochip directories
+    # This is the most reliable method across kernel versions
+    for entry in sorted(GPIO_SYSFS_PATH.iterdir()):
+        if entry.name.startswith("gpiochip"):
+            label_file = entry / "label"
+            base_file = entry / "base"
+            ngpio_file = entry / "ngpio"
 
-    if not gpio_path.exists():
-        # Fallback for older kernel/sysfs layout
-        return 0
+            if base_file.exists():
+                try:
+                    base = int(base_file.read_text().strip())
+                    # Check if this is the main GPIO controller (has ~28+ GPIOs)
+                    if ngpio_file.exists():
+                        ngpio = int(ngpio_file.read_text().strip())
+                        if ngpio >= 28:  # BCM GPIO controllers have 28+ pins
+                            return base
+                    # Check label for BCM controllers
+                    if label_file.exists():
+                        label = label_file.read_text().strip().lower()
+                        if "bcm" in label or "pinctrl" in label:
+                            return base
+                except (ValueError, OSError):
+                    continue
 
-    for chip_dir in gpio_path.iterdir():
-        label_file = chip_dir / "label"
-        base_file = chip_dir / "base"
+    # Method 2: Check /sys/bus/gpio/devices (alternative location)
+    gpio_bus_path = Path("/sys/bus/gpio/devices")
+    if gpio_bus_path.exists():
+        for chip_dir in gpio_bus_path.iterdir():
+            label_file = chip_dir / "label"
+            base_file = chip_dir / "base"
 
-        if label_file.exists() and base_file.exists():
-            label = label_file.read_text().strip()
-            # BCM2711 is the GPIO controller on Raspberry Pi 4
-            # BCM2835 is used on older Pis
-            if "bcm2711" in label.lower() or "bcm2835" in label.lower():
-                return int(base_file.read_text().strip())
+            if label_file.exists() and base_file.exists():
+                try:
+                    label = label_file.read_text().strip().lower()
+                    if "bcm" in label or "pinctrl" in label:
+                        return int(base_file.read_text().strip())
+                except (ValueError, OSError):
+                    continue
 
-    # Default fallback
+    # Method 3: Check for known Pi 4/5 base (512)
+    # If gpiochip512 exists, use 512 as base
+    if (GPIO_SYSFS_PATH / "gpiochip512").exists():
+        return 512
+
+    # Default fallback for older Pis (Pi 1/2/3)
     return 0
 
 
@@ -58,7 +86,29 @@ def export_gpio(pin: int, direction: str = "out") -> None:
 
     # Export the pin if not already exported
     if not pin_path.exists():
-        export_path.write_text(str(pin))
+        try:
+            export_path.write_text(str(pin))
+        except OSError as e:
+            # EBUSY (16) means pin is already exported
+            # EINVAL (22) means invalid pin number
+            if e.errno == 22:
+                raise OSError(
+                    f"Invalid GPIO pin number {pin}. "
+                    f"Check that the GPIO base is correct for your Pi model."
+                ) from e
+            raise
+
+        # Wait for sysfs to create the gpio directory
+        for _ in range(50):  # Wait up to 500ms
+            if pin_path.exists():
+                break
+            time.sleep(0.01)
+
+    # Wait for direction file to be writable
+    for _ in range(50):
+        if direction_path.exists():
+            break
+        time.sleep(0.01)
 
     # Set direction
     direction_path.write_text(direction)
