@@ -4,6 +4,7 @@ GPIO Control Layer using sysfs interface.
 Provides low-level GPIO access for Raspberry Pi without external dependencies.
 """
 
+import glob
 import os
 import time
 from pathlib import Path
@@ -21,47 +22,20 @@ def find_gpio_base() -> int:
     Raises:
         RuntimeError: If no GPIO controller is found.
     """
-    # Method 1: Check /sys/class/gpio for gpiochip directories
-    # This is the most reliable method across kernel versions
-    for entry in sorted(GPIO_SYSFS_PATH.iterdir()):
-        if entry.name.startswith("gpiochip"):
-            label_file = entry / "label"
-            base_file = entry / "base"
-            ngpio_file = entry / "ngpio"
+    # Method 1: Use glob like the original script - most reliable
+    for chip in glob.glob("/sys/class/gpio/gpiochip*"):
+        try:
+            with open(os.path.join(chip, "label")) as f:
+                label = f.read().strip()
 
-            if base_file.exists():
-                try:
-                    base = int(base_file.read_text().strip())
-                    # Check if this is the main GPIO controller (has ~28+ GPIOs)
-                    if ngpio_file.exists():
-                        ngpio = int(ngpio_file.read_text().strip())
-                        if ngpio >= 28:  # BCM GPIO controllers have 28+ pins
-                            return base
-                    # Check label for BCM controllers
-                    if label_file.exists():
-                        label = label_file.read_text().strip().lower()
-                        if "bcm" in label or "pinctrl" in label:
-                            return base
-                except (ValueError, OSError):
-                    continue
+            # Check for Pi 4 (bcm2711) or Pi 5 (pinctrl-rp1)
+            if label in ("pinctrl-bcm2711", "pinctrl-bcm2712", "pinctrl-rp1"):
+                with open(os.path.join(chip, "base")) as f:
+                    return int(f.read().strip())
+        except OSError:
+            pass
 
-    # Method 2: Check /sys/bus/gpio/devices (alternative location)
-    gpio_bus_path = Path("/sys/bus/gpio/devices")
-    if gpio_bus_path.exists():
-        for chip_dir in gpio_bus_path.iterdir():
-            label_file = chip_dir / "label"
-            base_file = chip_dir / "base"
-
-            if label_file.exists() and base_file.exists():
-                try:
-                    label = label_file.read_text().strip().lower()
-                    if "bcm" in label or "pinctrl" in label:
-                        return int(base_file.read_text().strip())
-                except (ValueError, OSError):
-                    continue
-
-    # Method 3: Check for known Pi 4/5 base (512)
-    # If gpiochip512 exists, use 512 as base
+    # Method 2: Check for known Pi 4/5 base (512)
     if (GPIO_SYSFS_PATH / "gpiochip512").exists():
         return 512
 

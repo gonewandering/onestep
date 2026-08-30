@@ -456,10 +456,10 @@ class MotorServer:
         self,
         host: str = "0.0.0.0",
         port: int = 8080,
-        step_pin: int = 18,
-        dir_pin: int = 23,
-        enable_pin: int = 24,
-        step_delay: float = 0.01,
+        step_pin: int = 17,
+        dir_pin: int = 27,
+        enable_pin: int = 22,
+        step_delay: float = 0.003,
     ):
         """
         Initialize the motor server.
@@ -543,10 +543,10 @@ class MotorServer:
 def run(
     host: str = "0.0.0.0",
     port: int = 8080,
-    step_pin: int = 18,
-    dir_pin: int = 23,
-    enable_pin: int = 24,
-    step_delay: float = 0.001,
+    step_pin: int = 17,
+    dir_pin: int = 27,
+    enable_pin: int = 22,
+    step_delay: float = 0.003,
 ) -> None:
     """
     Convenience function to start the motor control server.
@@ -576,10 +576,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Stepper Motor Web Control Server")
     parser.add_argument("--host", default="0.0.0.0", help="Host address (default: 0.0.0.0)")
     parser.add_argument("--port", type=int, default=8080, help="Port number (default: 8080)")
-    parser.add_argument("--step-pin", type=int, default=18, help="STEP pin BCM number (default: 18)")
-    parser.add_argument("--dir-pin", type=int, default=23, help="DIR pin BCM number (default: 23)")
-    parser.add_argument("--enable-pin", type=int, default=24, help="ENABLE pin BCM number (default: 24)")
-    parser.add_argument("--step-delay", type=float, default=0.01, help="Step delay in seconds (default: 0.01)")
+    parser.add_argument("--step-pin", type=int, default=17, help="STEP pin BCM number (default: 17)")
+    parser.add_argument("--dir-pin", type=int, default=27, help="DIR pin BCM number (default: 27)")
+    parser.add_argument("--enable-pin", type=int, default=22, help="ENABLE pin BCM number (default: 22)")
+    parser.add_argument("--step-delay", type=float, default=0.003, help="Step delay in seconds (default: 0.003)")
     parser.add_argument("--keyboard", type=str, default=None,
                         help="Keyboard device path (e.g., /dev/input/event0). Auto-detected if not specified.")
 

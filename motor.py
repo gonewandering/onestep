@@ -46,10 +46,10 @@ class StepperMotor:
 
     def __init__(
         self,
-        step_pin: int = 18,
-        dir_pin: int = 23,
-        enable_pin: int = 24,
-        step_delay: float = 0.01,
+        step_pin: int = 17,
+        dir_pin: int = 27,
+        enable_pin: int = 22,
+        step_delay: float = 0.003,
         gpio_base: int | None = None,
     ):
         """
