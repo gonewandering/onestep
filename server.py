@@ -5,15 +5,30 @@ Provides HTTP endpoints and an HTML interface for controlling the motor.
 """
 
 import json
+import os
 import select
 import signal
+import struct
 import sys
-import termios
 import threading
-import tty
 from http.server import HTTPServer, BaseHTTPRequestHandler
+from pathlib import Path
 
 from .motor import StepperMotor, MotorState
+
+
+# Linux input event constants
+EV_KEY = 0x01
+KEY_PRESS = 1
+KEY_RELEASE = 0
+
+# Key codes (from linux/input-event-codes.h)
+KEY_Q = 16
+KEY_R = 19
+KEY_S = 31
+KEY_T = 20
+KEY_F = 33
+KEY_SPACE = 57
 
 # HTML page with inline CSS and JavaScript
 HTML_PAGE = """<!DOCTYPE html>
@@ -237,87 +252,176 @@ class MotorRequestHandler(BaseHTTPRequestHandler):
             self._send_json({"error": "Not found"}, 404)
 
 
+def find_keyboard_device() -> str | None:
+    """
+    Find the USB keyboard input device.
+
+    Returns:
+        Path to the keyboard event device (e.g., /dev/input/event0), or None.
+    """
+    input_dir = Path("/dev/input")
+    by_id_dir = input_dir / "by-id"
+
+    # Method 1: Look for keyboard in /dev/input/by-id
+    if by_id_dir.exists():
+        for link in by_id_dir.iterdir():
+            if "kbd" in link.name.lower() or "keyboard" in link.name.lower():
+                target = link.resolve()
+                if target.exists():
+                    print(f"Found keyboard: {link.name} -> {target}")
+                    return str(target)
+
+    # Method 2: Check /sys/class/input for keyboard devices
+    sys_input = Path("/sys/class/input")
+    if sys_input.exists():
+        for event_dir in sorted(sys_input.iterdir()):
+            if not event_dir.name.startswith("event"):
+                continue
+            name_file = event_dir / "device" / "name"
+            if name_file.exists():
+                name = name_file.read_text().strip().lower()
+                # Look for keyboard-like devices
+                if "keyboard" in name or "kbd" in name:
+                    device_path = input_dir / event_dir.name
+                    if device_path.exists():
+                        print(f"Found keyboard: {name} at {device_path}")
+                        return str(device_path)
+
+    # Method 3: Fallback - try common event devices
+    for i in range(10):
+        device_path = input_dir / f"event{i}"
+        if device_path.exists():
+            # Check if it looks like a keyboard by reading its capabilities
+            caps_file = Path(f"/sys/class/input/event{i}/device/capabilities/key")
+            if caps_file.exists():
+                caps = caps_file.read_text().strip()
+                # Keyboards have lots of key capabilities
+                if len(caps) > 10:
+                    print(f"Found likely keyboard at {device_path}")
+                    return str(device_path)
+
+    return None
+
+
 class KeyboardListener:
     """
-    Listens for keyboard input to control the motor.
+    Listens for USB keyboard input to control the motor.
+
+    Reads directly from /dev/input/eventX to capture physical keyboard.
 
     Space bar toggles motor on/off.
     'f' starts forward, 'r' starts reverse, 's' stops.
     'q' quits the application.
     """
 
-    def __init__(self, motor: StepperMotor, on_quit: callable = None):
+    # Input event struct format
+    # On 64-bit: struct timeval (16 bytes) + type (2) + code (2) + value (4) = 24 bytes
+    # On 32-bit: struct timeval (8 bytes) + type (2) + code (2) + value (4) = 16 bytes
+    EVENT_FORMAT_64 = "llHHI"  # long, long, ushort, ushort, uint
+    EVENT_FORMAT_32 = "iiHHI"  # int, int, ushort, ushort, uint
+    EVENT_SIZE_64 = struct.calcsize(EVENT_FORMAT_64)
+    EVENT_SIZE_32 = struct.calcsize(EVENT_FORMAT_32)
+
+    def __init__(self, motor: StepperMotor, on_quit: callable = None, device: str = None):
         self.motor = motor
         self.on_quit = on_quit
+        self.device_path = device
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
-        self._old_settings = None
+        self._fd: int | None = None
 
-    def _setup_terminal(self):
-        """Set terminal to raw mode for single keypress reading."""
-        if sys.stdin.isatty():
-            self._old_settings = termios.tcgetattr(sys.stdin)
-            tty.setcbreak(sys.stdin.fileno())
+        # Detect event size based on architecture
+        import platform
+        self._is_64bit = platform.machine() in ("x86_64", "aarch64", "arm64")
+        self._event_format = self.EVENT_FORMAT_64 if self._is_64bit else self.EVENT_FORMAT_32
+        self._event_size = self.EVENT_SIZE_64 if self._is_64bit else self.EVENT_SIZE_32
 
-    def _restore_terminal(self):
-        """Restore terminal to original settings."""
-        if self._old_settings is not None:
-            termios.tcsetattr(sys.stdin, termios.TCSADRAIN, self._old_settings)
-            self._old_settings = None
+    def _handle_key(self, code: int) -> bool:
+        """
+        Handle a key press event.
 
-    def _read_key(self) -> str | None:
-        """Read a single keypress, non-blocking."""
-        if not sys.stdin.isatty():
-            return None
-        # Use select to check if input is available (100ms timeout)
-        ready, _, _ = select.select([sys.stdin], [], [], 0.1)
-        if ready:
-            return sys.stdin.read(1)
-        return None
+        Returns True if should quit.
+        """
+        if code == KEY_SPACE:
+            if self.motor.state == MotorState.STOPPED:
+                self.motor.forward()
+                print("[FORWARD]")
+            else:
+                self.motor.stop()
+                print("[STOPPED]")
+        elif code == KEY_F:
+            self.motor.forward()
+            print("[FORWARD]")
+        elif code == KEY_R:
+            self.motor.reverse()
+            print("[REVERSE]")
+        elif code == KEY_S:
+            self.motor.stop()
+            print("[STOPPED]")
+        elif code == KEY_T:
+            self.motor.stop()
+            print("[TESTING]")
+            self.motor.test_steps(count=200, delay=0.005)
+            print("[STOPPED]")
+        elif code == KEY_Q:
+            print("[QUIT]")
+            return True
+        return False
 
     def _listener_loop(self):
         """Main loop for keyboard listening."""
-        try:
-            self._setup_terminal()
-            print("\nKeyboard controls: SPACE=toggle, F=forward, R=reverse, S=stop, T=test, Q=quit")
+        # Find keyboard device if not specified
+        if not self.device_path:
+            self.device_path = find_keyboard_device()
 
+        if not self.device_path:
+            print("Warning: No USB keyboard found. Keyboard control disabled.")
+            return
+
+        print(f"Opening keyboard device: {self.device_path}")
+        print("Keyboard controls: SPACE=toggle, F=forward, R=reverse, S=stop, T=test, Q=quit")
+
+        try:
+            self._fd = os.open(self.device_path, os.O_RDONLY | os.O_NONBLOCK)
+        except PermissionError:
+            print(f"Error: Cannot open {self.device_path}. Run with sudo or add user to 'input' group.")
+            return
+        except OSError as e:
+            print(f"Error opening keyboard: {e}")
+            return
+
+        try:
             while not self._stop_event.is_set():
-                key = self._read_key()
-                if key is None:
+                # Wait for input with timeout
+                ready, _, _ = select.select([self._fd], [], [], 0.1)
+                if not ready:
                     continue
 
-                key = key.lower()
+                try:
+                    data = os.read(self._fd, self._event_size)
+                except BlockingIOError:
+                    continue
 
-                if key == ' ':
-                    # Toggle: if running, stop; if stopped, start forward
-                    if self.motor.state == MotorState.STOPPED:
-                        self.motor.forward()
-                        print("\r[FORWARD]  ", end="", flush=True)
-                    else:
-                        self.motor.stop()
-                        print("\r[STOPPED]  ", end="", flush=True)
-                elif key == 'f':
-                    self.motor.forward()
-                    print("\r[FORWARD]  ", end="", flush=True)
-                elif key == 'r':
-                    self.motor.reverse()
-                    print("\r[REVERSE]  ", end="", flush=True)
-                elif key == 's':
-                    self.motor.stop()
-                    print("\r[STOPPED]  ", end="", flush=True)
-                elif key == 't':
-                    # Stop continuous mode and run test steps
-                    self.motor.stop()
-                    print("\r[TESTING]  ")
-                    self.motor.test_steps(count=200, delay=0.005)
-                    print("[STOPPED]  ", end="", flush=True)
-                elif key == 'q':
-                    print("\r[QUIT]     ")
-                    if self.on_quit:
-                        self.on_quit()
-                    break
+                if len(data) < self._event_size:
+                    continue
+
+                # Parse the input event
+                event = struct.unpack(self._event_format, data)
+                # event = (tv_sec, tv_usec, type, code, value)
+                ev_type = event[2]
+                ev_code = event[3]
+                ev_value = event[4]
+
+                # Only handle key press events (not release or repeat)
+                if ev_type == EV_KEY and ev_value == KEY_PRESS:
+                    if self._handle_key(ev_code):
+                        if self.on_quit:
+                            self.on_quit()
+                        break
         finally:
-            self._restore_terminal()
+            if self._fd is not None:
+                os.close(self._fd)
+                self._fd = None
 
     def start(self):
         """Start the keyboard listener in a background thread."""
@@ -330,7 +434,6 @@ class KeyboardListener:
     def stop(self):
         """Stop the keyboard listener."""
         self._stop_event.set()
-        self._restore_terminal()
         if self._thread is not None:
             self._thread.join(timeout=1.0)
 
@@ -346,6 +449,9 @@ class MotorServer:
         server.run()  # Blocks until Ctrl+C
     """
 
+    # Class-level keyboard device path (set from command line)
+    _keyboard_device: str | None = None
+
     def __init__(
         self,
         host: str = "0.0.0.0",
@@ -353,7 +459,7 @@ class MotorServer:
         step_pin: int = 18,
         dir_pin: int = 23,
         enable_pin: int = 24,
-        step_delay: float = 0.001,
+        step_delay: float = 0.01,
     ):
         """
         Initialize the motor server.
@@ -400,7 +506,11 @@ class MotorServer:
         MotorRequestHandler.motor = self.motor
 
         # Start keyboard listener
-        self._keyboard = KeyboardListener(self.motor, on_quit=lambda: self.shutdown())
+        self._keyboard = KeyboardListener(
+            self.motor,
+            on_quit=lambda: self.shutdown(),
+            device=self._keyboard_device
+        )
         self._keyboard.start()
 
         # Create and start HTTP server
@@ -469,9 +579,14 @@ if __name__ == "__main__":
     parser.add_argument("--step-pin", type=int, default=18, help="STEP pin BCM number (default: 18)")
     parser.add_argument("--dir-pin", type=int, default=23, help="DIR pin BCM number (default: 23)")
     parser.add_argument("--enable-pin", type=int, default=24, help="ENABLE pin BCM number (default: 24)")
-    parser.add_argument("--step-delay", type=float, default=0.001, help="Step delay in seconds (default: 0.001)")
+    parser.add_argument("--step-delay", type=float, default=0.01, help="Step delay in seconds (default: 0.01)")
+    parser.add_argument("--keyboard", type=str, default=None,
+                        help="Keyboard device path (e.g., /dev/input/event0). Auto-detected if not specified.")
 
     args = parser.parse_args()
+
+    # Store keyboard device for MotorServer to use
+    MotorServer._keyboard_device = args.keyboard
 
     run(
         host=args.host,
