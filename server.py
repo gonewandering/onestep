@@ -489,11 +489,15 @@ class MotorServer:
 
         Handles SIGINT (Ctrl+C) for graceful shutdown.
         """
+        self._shutting_down = False
+
         # Set up signal handler for graceful shutdown
         def signal_handler(signum, frame):
+            if self._shutting_down:
+                return
             print("\nShutting down...")
-            self.shutdown()
-            sys.exit(0)
+            # Spawn thread to call shutdown (avoids deadlock)
+            threading.Thread(target=self._trigger_shutdown, daemon=True).start()
 
         signal.signal(signal.SIGINT, signal_handler)
         signal.signal(signal.SIGTERM, signal_handler)
@@ -508,7 +512,7 @@ class MotorServer:
         # Start keyboard listener
         self._keyboard = KeyboardListener(
             self.motor,
-            on_quit=lambda: self.shutdown(),
+            on_quit=self._trigger_shutdown,
             device=self._keyboard_device
         )
         self._keyboard.start()
@@ -522,17 +526,30 @@ class MotorServer:
             self._server.serve_forever()
         except KeyboardInterrupt:
             pass
-        finally:
-            self.shutdown()
 
-    def shutdown(self) -> None:
-        """Shut down the server and clean up resources."""
+        # Clean up after serve_forever exits
+        self._cleanup()
+
+    def _trigger_shutdown(self) -> None:
+        """Trigger server shutdown (can be called from any thread)."""
+        if self._shutting_down:
+            return
+        self._shutting_down = True
+
+        # Stop the HTTP server (this will cause serve_forever to return)
+        if self._server:
+            self._server.shutdown()
+
+    def _cleanup(self) -> None:
+        """Clean up all resources."""
+        self._shutting_down = True
+
         if self._keyboard:
             self._keyboard.stop()
             self._keyboard = None
 
         if self._server:
-            self._server.shutdown()
+            self._server.server_close()
             self._server = None
 
         print("Cleaning up motor...")
