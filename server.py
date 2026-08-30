@@ -5,10 +5,13 @@ Provides HTTP endpoints and an HTML interface for controlling the motor.
 """
 
 import json
+import select
 import signal
 import sys
+import termios
+import threading
+import tty
 from http.server import HTTPServer, BaseHTTPRequestHandler
-from typing import Callable
 
 from .motor import StepperMotor, MotorState
 
@@ -234,6 +237,98 @@ class MotorRequestHandler(BaseHTTPRequestHandler):
             self._send_json({"error": "Not found"}, 404)
 
 
+class KeyboardListener:
+    """
+    Listens for keyboard input to control the motor.
+
+    Space bar toggles motor on/off.
+    'f' starts forward, 'r' starts reverse, 's' stops.
+    'q' quits the application.
+    """
+
+    def __init__(self, motor: StepperMotor, on_quit: callable = None):
+        self.motor = motor
+        self.on_quit = on_quit
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._old_settings = None
+
+    def _setup_terminal(self):
+        """Set terminal to raw mode for single keypress reading."""
+        if sys.stdin.isatty():
+            self._old_settings = termios.tcgetattr(sys.stdin)
+            tty.setcbreak(sys.stdin.fileno())
+
+    def _restore_terminal(self):
+        """Restore terminal to original settings."""
+        if self._old_settings is not None:
+            termios.tcsetattr(sys.stdin, termios.TCSADRAIN, self._old_settings)
+            self._old_settings = None
+
+    def _read_key(self) -> str | None:
+        """Read a single keypress, non-blocking."""
+        if not sys.stdin.isatty():
+            return None
+        # Use select to check if input is available (100ms timeout)
+        ready, _, _ = select.select([sys.stdin], [], [], 0.1)
+        if ready:
+            return sys.stdin.read(1)
+        return None
+
+    def _listener_loop(self):
+        """Main loop for keyboard listening."""
+        try:
+            self._setup_terminal()
+            print("\nKeyboard controls: SPACE=toggle, F=forward, R=reverse, S=stop, Q=quit")
+
+            while not self._stop_event.is_set():
+                key = self._read_key()
+                if key is None:
+                    continue
+
+                key = key.lower()
+
+                if key == ' ':
+                    # Toggle: if running, stop; if stopped, start forward
+                    if self.motor.state == MotorState.STOPPED:
+                        self.motor.forward()
+                        print("\r[FORWARD]  ", end="", flush=True)
+                    else:
+                        self.motor.stop()
+                        print("\r[STOPPED]  ", end="", flush=True)
+                elif key == 'f':
+                    self.motor.forward()
+                    print("\r[FORWARD]  ", end="", flush=True)
+                elif key == 'r':
+                    self.motor.reverse()
+                    print("\r[REVERSE]  ", end="", flush=True)
+                elif key == 's':
+                    self.motor.stop()
+                    print("\r[STOPPED]  ", end="", flush=True)
+                elif key == 'q':
+                    print("\r[QUIT]     ")
+                    if self.on_quit:
+                        self.on_quit()
+                    break
+        finally:
+            self._restore_terminal()
+
+    def start(self):
+        """Start the keyboard listener in a background thread."""
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._stop_event.clear()
+        self._thread = threading.Thread(target=self._listener_loop, daemon=True)
+        self._thread.start()
+
+    def stop(self):
+        """Stop the keyboard listener."""
+        self._stop_event.set()
+        self._restore_terminal()
+        if self._thread is not None:
+            self._thread.join(timeout=1.0)
+
+
 class MotorServer:
     """
     Web server for stepper motor control.
@@ -274,6 +369,7 @@ class MotorServer:
             step_delay=step_delay,
         )
         self._server: HTTPServer | None = None
+        self._keyboard: KeyboardListener | None = None
 
     def run(self) -> None:
         """
@@ -297,6 +393,10 @@ class MotorServer:
         # Set motor reference on handler class
         MotorRequestHandler.motor = self.motor
 
+        # Start keyboard listener
+        self._keyboard = KeyboardListener(self.motor, on_quit=lambda: self.shutdown())
+        self._keyboard.start()
+
         # Create and start HTTP server
         self._server = HTTPServer((self.host, self.port), MotorRequestHandler)
         print(f"Server running at http://{self.host}:{self.port}")
@@ -311,6 +411,10 @@ class MotorServer:
 
     def shutdown(self) -> None:
         """Shut down the server and clean up resources."""
+        if self._keyboard:
+            self._keyboard.stop()
+            self._keyboard = None
+
         if self._server:
             self._server.shutdown()
             self._server = None
