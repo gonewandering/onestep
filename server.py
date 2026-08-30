@@ -279,7 +279,7 @@ class KeyboardListener:
         """Main loop for keyboard listening."""
         try:
             self._setup_terminal()
-            print("\nKeyboard controls: SPACE=toggle, F=forward, R=reverse, S=stop, Q=quit")
+            print("\nKeyboard controls: SPACE=toggle, F=forward, R=reverse, S=stop, T=test, Q=quit")
 
             while not self._stop_event.is_set():
                 key = self._read_key()
@@ -305,6 +305,12 @@ class KeyboardListener:
                 elif key == 's':
                     self.motor.stop()
                     print("\r[STOPPED]  ", end="", flush=True)
+                elif key == 't':
+                    # Stop continuous mode and run test steps
+                    self.motor.stop()
+                    print("\r[TESTING]  ")
+                    self.motor.test_steps(count=200, delay=0.005)
+                    print("[STOPPED]  ", end="", flush=True)
                 elif key == 'q':
                     print("\r[QUIT]     ")
                     if self.on_quit:

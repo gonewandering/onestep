@@ -49,7 +49,7 @@ class StepperMotor:
         step_pin: int = 18,
         dir_pin: int = 23,
         enable_pin: int = 24,
-        step_delay: float = 0.001,
+        step_delay: float = 0.01,
         gpio_base: int | None = None,
     ):
         """
@@ -233,6 +233,50 @@ class StepperMotor:
         # Clean up GPIO
         self._cleanup_pins()
         self._set_state(MotorState.STOPPED)
+
+    def test_steps(self, count: int = 200, delay: float = 0.005) -> None:
+        """
+        Perform a test sequence of steps to verify GPIO is working.
+
+        This bypasses the threading and directly pulses the STEP pin.
+
+        Args:
+            count: Number of steps to perform.
+            delay: Delay between steps in seconds.
+        """
+        from pathlib import Path
+
+        if not self._pins_initialized:
+            self._init_pins()
+
+        # Verify GPIO files exist and show their paths
+        step_sysfs = self.gpio_base + self.step_pin
+        value_path = Path(f"/sys/class/gpio/gpio{step_sysfs}/value")
+        print(f"STEP pin value file: {value_path}")
+        print(f"  Exists: {value_path.exists()}")
+
+        if value_path.exists():
+            current = value_path.read_text().strip()
+            print(f"  Current value: {current}")
+
+        print(f"Testing {count} steps with {delay}s delay...")
+
+        # Set direction forward
+        if self._dir_gpio:
+            self._dir_gpio.high()
+
+        # Perform steps directly (not via thread)
+        for i in range(count):
+            if self._step_gpio:
+                self._step_gpio.high()
+                time.sleep(delay / 2)
+                self._step_gpio.low()
+                time.sleep(delay / 2)
+
+            if (i + 1) % 50 == 0:
+                print(f"  Step {i + 1}/{count}")
+
+        print("Test complete.")
 
     def __enter__(self) -> "StepperMotor":
         """Context manager entry - starts the motor control system."""
